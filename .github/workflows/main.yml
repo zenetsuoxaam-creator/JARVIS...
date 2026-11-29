@@ -1,0 +1,148 @@
+name: Build Jarvis APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.2.1 (backup)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.2.1
+          cache-disabled: true
+
+      - name: Find project (zip ho to extract karo)
+        shell: bash
+        run: |
+          find_proj() {
+            find . -type f \( -name settings.gradle.kts -o -name settings.gradle \) \
+              -not -path "*/build/*" -not -path "*/node_modules/*" | head -n 1
+          }
+          F=$(find_proj)
+          if [ -z "$F" ]; then
+            echo "Project nahi mila, zip dhoondh raha hoon..."
+            sudo apt-get install -y unzip > /dev/null 2>&1 || true
+            COUNT=0
+            for Z in $(find . -maxdepth 3 -type f -iname "*.zip" -not -path "./.git/*"); do
+              COUNT=$((COUNT+1))
+              mkdir -p "_src/$COUNT"
+              unzip -q -o "$Z" -d "_src/$COUNT" || true
+            done
+            F=$(find_proj)
+          fi
+          if [ -z "$F" ]; then
+            echo "::error::Na project files mili na koi zip."
+            ls -R | head -60
+            exit 1
+          fi
+          D=$(dirname "$F")
+          echo "PROJECT_DIR=$D" >> "$GITHUB_ENV"
+          echo "Project mila: $D"
+
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+
+      - name: Known fix (CallAudioState import)
+        shell: bash
+        run: |
+          F=$(find "$PROJECT_DIR" -name JarvisInCallService.kt | head -n 1)
+          if [ -n "$F" ] && ! grep -q "^import android.telecom.CallAudioState" "$F"; then
+            sed -i '0,/^import /s//import android.telecom.CallAudioState\nimport /' "$F"
+            echo "CallAudioState import joda gaya"
+          fi
+
+      - name: Write auto-fixer
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/autofix.py" <<'PY'
+          import re, sys
+          IMPORTS = {
+           "CallAudioState":"android.telecom.CallAudioState","TelecomManager":"android.telecom.TelecomManager",
+           "VideoProfile":"android.telecom.VideoProfile","Call":"android.telecom.Call",
+           "Context":"android.content.Context","Intent":"android.content.Intent","Uri":"android.net.Uri",
+           "Build":"android.os.Build","Bundle":"android.os.Bundle","Handler":"android.os.Handler",
+           "Looper":"android.os.Looper","Settings":"android.provider.Settings","Log":"android.util.Log",
+           "Toast":"android.widget.Toast","File":"java.io.File","Locale":"java.util.Locale",
+           "Date":"java.util.Date","URL":"java.net.URL","JSONObject":"org.json.JSONObject",
+           "JSONArray":"org.json.JSONArray","AudioManager":"android.media.AudioManager",
+           "PackageManager":"android.content.pm.PackageManager","Manifest":"android.Manifest",
+           "Color":"android.graphics.Color","FileProvider":"androidx.core.content.FileProvider",
+           "NotificationManagerCompat":"androidx.core.app.NotificationManagerCompat",
+           "Executors":"java.util.concurrent.Executors","SimpleDateFormat":"java.text.SimpleDateFormat",
+           "BluetoothAdapter":"android.bluetooth.BluetoothAdapter","BluetoothDevice":"android.bluetooth.BluetoothDevice",
+           "KeyEvent":"android.view.KeyEvent","View":"android.view.View","Gravity":"android.view.Gravity",
+           "TextToSpeech":"android.speech.tts.TextToSpeech","ComponentName":"android.content.ComponentName",
+           "PendingIntent":"android.app.PendingIntent","NotificationManager":"android.app.NotificationManager",
+           "NotificationChannel":"android.app.NotificationChannel","Activity":"android.app.Activity",
+           "Service":"android.app.Service","IBinder":"android.os.IBinder",
+           "SharedPreferences":"android.content.SharedPreferences",
+           "BroadcastReceiver":"android.content.BroadcastReceiver","IntentFilter":"android.content.IntentFilter",
+          }
+          log = open(sys.argv[1], errors="ignore").read()
+          changed = 0
+          for path, name in set(re.findall(r"e: (?:file://)?(/\S+?\.kt):\d+:\d+ Unresolved reference: (\w+)", log)):
+              fq = IMPORTS.get(name)
+              if not fq:
+                  continue
+              src = open(path).read()
+              if re.search(r"^import %s\s*$" % re.escape(fq), src, re.M):
+                  continue
+              line = "import %s\n" % fq
+              if re.search(r"^import ", src, re.M):
+                  src = re.sub(r"^(import )", line + r"\1", src, count=1, flags=re.M)
+              else:
+                  src = re.sub(r"^(package [^\n]*\n)", r"\1\n" + line, src, count=1, flags=re.M)
+              open(path, "w").write(src)
+              print("AUTOFIX:", path.split("/")[-1], "me", fq, "import joda")
+              changed += 1
+          sys.exit(0 if changed else 3)
+          PY
+
+      - name: Build debug APK (auto-fix ke saath)
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ]; then chmod +x gradlew; CMD="./gradlew"; else CMD="gradle"; fi
+          OK=0
+          for i in 1 2 3; do
+            echo "=== Build try $i ==="
+            set +e
+            $CMD assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -eq 0 ]; then OK=1; break; fi
+            if ! python3 "$RUNNER_TEMP/autofix.py" build.log; then
+              echo "Auto-fix ke liye kuch nahi mila."
+              break
+            fi
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "::error::Build fail. Saare errors neeche:"
+            grep -E "^e: |error:|What went wrong" -A1 build.log | sed 's#file:///home/runner/work/[^/]*/[^/]*/##' | head -60
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-debug-apk
+          path: "**/build/outputs/apk/debug/*.apk"
+          if-no-files-found: error
